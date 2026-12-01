@@ -44,8 +44,24 @@ def seeds(question: str, g=None, k_pages: int = 3) -> list[str]:
       2. the pages of the top-`k_pages` BM25 chunks for the question ("page:<slug>").
     """
     g = g or graph()
-    # Part 6 — TODO: label match in the question + BM25 page seeds
-    raise NotImplementedError("TODO(Part 6): label match in the question + BM25 page seeds")
+    q_canon = canon(question)
+    candidates = []
+    for n, d in g.nodes(data=True):
+        if d.get("type") in ("Page", "Section", None):
+            continue
+        lbl = canon(d.get("label", ""))
+        if not lbl or (" " not in lbl and "." not in lbl and len(lbl) < 4):
+            continue
+        candidates.append((len(lbl), n, lbl))
+    out: list[str] = []
+    for _, n, lbl in sorted(candidates, reverse=True):
+        if re.search(r"(?<![a-z0-9_.])" + re.escape(lbl) + r"(?![a-z0-9_.])", q_canon):
+            out.append(n)
+    for c in get_retriever().search(question, k_pages):
+        pid = f"page:{c['slug']}"
+        if pid in g:
+            out.append(pid)
+    return list(dict.fromkeys(out))
 
 
 # --------------------------------------------------------------------------- expand
@@ -55,8 +71,29 @@ def expand(g, start: list[str], hops: int = 2) -> tuple[set[str], list[tuple]]:
     A node with total degree > HUB_DEGREE may be reached but is not expanded further
     (seeds are always expanded). Returns (visited nodes, list of traversed edges as
     (u, v, data) tuples, each edge once)."""
-    # Part 6 — TODO: BFS over in+out edges with relation filter and hub cut-off
-    raise NotImplementedError("TODO(Part 6): BFS over in+out edges with relation filter and hub cut-off")
+    seed_set = set(start)
+    visited = {n for n in start if n in g}
+    q = deque((n, 0) for n in start if n in g)
+    seen_edges: set[tuple] = set()
+    edges: list[tuple] = []
+    while q:
+        n, depth = q.popleft()
+        if depth >= hops:
+            continue
+        if n not in seed_set and g.degree(n) > HUB_DEGREE:
+            continue
+        for u, v, k, d in list(g.out_edges(n, keys=True, data=True)) + list(g.in_edges(n, keys=True, data=True)):
+            if d.get("relation") in SKIP_RELATIONS:
+                continue
+            ekey = (u, v, k)
+            if ekey not in seen_edges:
+                seen_edges.add(ekey)
+                edges.append((u, v, d))
+            nbr = v if u == n else u
+            if nbr not in visited:
+                visited.add(nbr)
+                q.append((nbr, depth + 1))
+    return visited, edges
 
 
 # --------------------------------------------------------------------------- textualize
@@ -77,8 +114,47 @@ def textualize(g, question: str, nodes: set[str], edges: list[tuple]) -> tuple[s
       cite them, keep MAX_PAGES, and add the best BM25 chunk *from that page* for the question.
       Format passages as "[slug] text" so generate() can cite them.
     """
-    # Part 6 — TODO: rank + format facts, then attach one passage per top page
-    raise NotImplementedError("TODO(Part 6): rank + format facts, then attach one passage per top page")
+    q_toks = set(tokenize(question))
+    kept_edges = [
+        (u, v, d) for u, v, d in edges
+        if d.get("layer") == "llm" or d.get("relation") in ("RELATED", "LINKS_TO", "MENTIONS")
+    ]
+    kept_edges.sort(key=lambda e: -_edge_score(e[2], q_toks, g, e[0], e[1]))
+    kept_edges = kept_edges[:MAX_FACTS]
+
+    fact_lines = []
+    page_counts: dict[str, int] = {}
+    for u, v, d in kept_edges:
+        src = d.get("source", "")
+        ev = f' "{d["evidence"]}"' if d.get("layer") == "llm" and d.get("evidence") else ""
+        fact_lines.append(f"{_label(g, u)} -[{d['relation']}]-> {_label(g, v)}   [{src}]{ev}")
+        for node in (u, v):
+            if node.startswith("page:") and node in nodes:
+                slug = node[5:]
+                page_counts[slug] = page_counts.get(slug, 0) + 1
+        if src and f"page:{src}" in nodes:
+            page_counts[src] = page_counts.get(src, 0) + 1
+
+    for node in nodes:
+        if node.startswith("page:"):
+            page_counts.setdefault(node[5:], 0)
+
+    top_slugs = [s for s, _ in sorted(page_counts.items(), key=lambda x: -x[1])[:MAX_PAGES]]
+    ret = get_retriever()
+    scores = ret.bm25.scores(tokenize(question))
+    passages = []
+    for slug in top_slugs:
+        idxs = [i for i, c in enumerate(ret.chunks) if c["slug"] == slug]
+        if idxs:
+            best = max(idxs, key=lambda i: scores[i])
+            passages.append(f"[{slug}] {ret.chunks[best]['text']}")
+
+    parts = []
+    if fact_lines:
+        parts.append("Knowledge graph facts:\n" + "\n".join(fact_lines))
+    if passages:
+        parts.append("Page passages:\n" + "\n\n".join(passages))
+    return "\n\n".join(parts), top_slugs
 
 
 # --------------------------------------------------------------------------- answer
@@ -95,6 +171,27 @@ def answer(question: str, hops: int = 2, hybrid: bool = False) -> dict:
     return {"answer": generate(question, context), "pages": pages, "seeds": start[:10],
             "subgraph": {"nodes": len(nodes), "edges": len(edges)},
             "context_tokens": llm.approx_tokens(context)}
+
+
+def global_answer(question: str, k_comms: int = 4) -> dict:
+    """Global GraphRAG search over Louvain community summaries (plus top-2 BM25 chunks)."""
+    import json
+    from . import config
+    path = config.OUT / "communities.json"
+    if not path.exists():
+        raise SystemExit("out/communities.json missing: run `python -m kb.graph_build --communities` first")
+    comms = json.loads(path.read_text(encoding="utf-8"))
+    from .retriever import BM25
+    bm = BM25([tokenize(c["summary"]) for c in comms])
+    top = [comms[i] for i, _ in bm.top(tokenize(question), k_comms)] or comms[:k_comms]
+    ctx_parts = [f"[community:{c['id']}] (pages: {', '.join(c['pages'][:6])})\n{c['summary']}" for c in top]
+    pages = list(dict.fromkeys(p for c in top for p in c["pages"]))
+    extra = get_retriever().search(question, 2)
+    ctx_parts.extend(f"[{c['slug']}] {c['text']}" for c in extra)
+    pages = list(dict.fromkeys(list(dict.fromkeys(c["slug"] for c in extra)) + pages))
+    context = "\n\n".join(ctx_parts)
+    return {"answer": generate(question, context), "pages": pages[:MAX_PAGES],
+            "communities": [c["id"] for c in top], "context_tokens": llm.approx_tokens(context)}
 
 
 def related(entity: str, g=None) -> list[str]:
@@ -115,9 +212,14 @@ if __name__ == "__main__":
     ap.add_argument("question", nargs="*")
     ap.add_argument("--related")
     ap.add_argument("--hybrid", action="store_true")
+    ap.add_argument("--global", dest="use_global", action="store_true", help="use Louvain community summaries")
     args = ap.parse_args()
     if args.related:
         print("\n".join(related(args.related)) or "(no semantic edges: did you build with the LLM layer?)")
+    elif args.use_global:
+        q = " ".join(args.question) or "Which centrality measures take link direction into account?"
+        out = global_answer(q)
+        print(out["answer"], "\n\ncommunities:", out["communities"], "| pages:", ", ".join(out["pages"]))
     else:
         q = " ".join(args.question) or "Can I use the 3D view together with map mode?"
         out = answer(q, hybrid=args.hybrid)

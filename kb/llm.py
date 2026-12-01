@@ -248,15 +248,17 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
 
     fn = _PROVIDERS[provider]
     t0 = time.time()
-    for attempt in range(4):
+    for attempt in range(6):
         try:
             text, tin, tout = fn(model, system, prompt, max_tokens)
             break
         except Exception as exc:  # retry transient errors with backoff
-            if attempt == 3 or provider == "stub":
+            if attempt == 5 or provider == "stub":
                 raise
             wait = 2 ** attempt * 3
-            print(f"  [llm] {type(exc).__name__}: {str(exc)[:120]} -> retry in {wait}s")
+            if m := re.search(r"try again in (\d+(?:\.\d+)?)s", str(exc)):
+                wait = max(wait, float(m.group(1)) + 1.0)
+            print(f"  [llm] {type(exc).__name__}: {str(exc)[:120]} -> retry in {wait:.1f}s")
             time.sleep(wait)
     sec = time.time() - t0
     u.seconds += sec

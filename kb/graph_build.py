@@ -82,8 +82,32 @@ def deterministic_layer(g: nx.MultiDiGraph, pages: list[dict]) -> None:
     Edge attributes: relation, layer="deterministic", source=<page slug or "api">.
     Only add NEXT / LINKS_TO edges to pages that exist in `pages`.
     """
-    # Part 5 — TODO: nodes + IN_SECTION, NEXT, LINKS_TO, MENTIONS, MEMBER_OF
-    raise NotImplementedError("TODO(Part 5): nodes + IN_SECTION, NEXT, LINKS_TO, MENTIONS, MEMBER_OF")
+    page_ids = {p["slug"] for p in pages}
+    for p in pages:
+        pid = f"page:{p['slug']}"
+        sec = p.get("section", "")
+        g.add_node(pid, type="Page", label=p["title"], title=p["title"], section=sec)
+        if sec:
+            sid = f"section:{sec}"
+            g.add_node(sid, type="Section", label=sec)
+            g.add_edge(pid, sid, relation="IN_SECTION", layer="deterministic", source=p["slug"])
+    for p in pages:
+        pid = f"page:{p['slug']}"
+        nxt = p.get("next", "")
+        if nxt and nxt in page_ids:
+            g.add_edge(pid, f"page:{nxt}", relation="NEXT", layer="deterministic", source=p["slug"])
+        for lnk in p.get("links", []):
+            if lnk in page_ids and lnk != p["slug"]:
+                g.add_edge(pid, f"page:{lnk}", relation="LINKS_TO", layer="deterministic", source=p["slug"])
+        for sym in p.get("symbols", []):
+            sym_id = f"sym:{sym}"
+            g.add_node(sym_id, type="Symbol", label=sym)
+            g.add_edge(pid, sym_id, relation="MENTIONS", layer="deterministic", source=p["slug"])
+            if "." in sym:
+                obj = sym.split(".", 1)[0]
+                obj_id = f"obj:{obj}"
+                g.add_node(obj_id, type="Object", label=obj)
+                g.add_edge(sym_id, obj_id, relation="MEMBER_OF", layer="deterministic", source="api")
 
 
 # ------------------------------------------------------------------ (b) layer
@@ -91,8 +115,26 @@ def extract_triples(page: dict) -> list[dict]:
     """Call the strong model with EXTRACT_SYSTEM on one page and return only VALID triples:
     relation in RELATIONS, non-empty head/tail, evidence_ok(...) True. Unknown types become
     "Feature". Add "source": page slug to every triple."""
-    # Part 5 — TODO: prompt, parse a JSON array, validate against the ontology + evidence
-    raise NotImplementedError("TODO(Part 5): prompt, parse a JSON array, validate against the ontology + evidence")
+    prompt = f"Title: {page['title']}\nSlug: {page['slug']}\n\n{page['markdown'][:6000]}"
+    raw = llm.chat(prompt, system=EXTRACT_SYSTEM, tier="strong", max_tokens=1500)
+    items = llm.parse_json(raw, default=[])
+    if not isinstance(items, list):
+        return []
+    valid = []
+    for t in items:
+        if not isinstance(t, dict):
+            continue
+        head = str(t.get("head", "") or "").strip()
+        tail = str(t.get("tail", "") or "").strip()
+        rel = str(t.get("relation", "") or "").strip()
+        ev = str(t.get("evidence", "") or "").strip()
+        if not head or not tail or rel not in RELATIONS or not evidence_ok(ev, page["markdown"]):
+            continue
+        ht = t.get("head_type") if t.get("head_type") in ENTITY_TYPES else "Feature"
+        tt = t.get("tail_type") if t.get("tail_type") in ENTITY_TYPES else "Feature"
+        valid.append({"head": head, "head_type": ht, "relation": rel,
+                      "tail": tail, "tail_type": tt, "evidence": ev, "source": page["slug"]})
+    return valid
 
 
 def llm_layer(g: nx.MultiDiGraph, pages: list[dict]) -> list[dict]:
@@ -138,8 +180,28 @@ def derived_layer(g: nx.MultiDiGraph, min_shared: int = 2) -> None:
         neighbours; attribute weight = number shared.
     Use layer="derived".
     """
-    # Part 5 — TODO: MENTIONED_IN from llm edges, RELATED from shared neighbours
-    raise NotImplementedError("TODO(Part 5): MENTIONED_IN from llm edges, RELATED from shared neighbours")
+    mentioned: set[tuple[str, str]] = set()
+    for u, v, d in list(g.edges(data=True)):
+        if d.get("layer") == "llm" and d.get("source"):
+            pnode = f"page:{d['source']}"
+            if pnode in g:
+                for ent in (u, v):
+                    if (ent, pnode) not in mentioned:
+                        mentioned.add((ent, pnode))
+                        g.add_edge(ent, pnode, relation="MENTIONED_IN", layer="derived", source=d["source"])
+    concepts: dict[str, set[str]] = defaultdict(set)
+    for u, v, d in g.edges(data=True):
+        if d.get("relation") == "MENTIONS":
+            concepts[u].add(v)
+        elif d.get("relation") == "MENTIONED_IN":
+            concepts[v].add(u)
+    pages = sorted(concepts)
+    for i, a in enumerate(pages):
+        for b in pages[i + 1:]:
+            w = len(concepts[a] & concepts[b])
+            if w >= min_shared:
+                g.add_edge(a, b, relation="RELATED", layer="derived", weight=w, source="derived")
+                g.add_edge(b, a, relation="RELATED", layer="derived", weight=w, source="derived")
 
 
 # --------------------------------------------------------- stretch: similar layer
@@ -155,6 +217,46 @@ def similar_layer(g: nx.MultiDiGraph, min_jaccard: float = 0.5, min_pages: int =
     """
     # Part 5 — TODO: (stretch) Jaccard of the page sets of same-type concepts
     raise NotImplementedError("TODO(Part 5): (stretch) Jaccard of the page sets of same-type concepts")
+
+
+# --------------------------------------------------------- bonus: community summaries
+COMMUNITIES_FILE = config.OUT / "communities.json"
+
+
+def build_communities(g: nx.MultiDiGraph | None = None, min_size: int = 3) -> list[dict]:
+    """Detect communities with Louvain and summarise each using the fast tier."""
+    g = g or load()
+    ug = g.to_undirected()
+    comms = [sorted(c) for c in nx.community.louvain_communities(ug, seed=42) if len(c) >= min_size]
+    comms.sort(key=len, reverse=True)
+
+    def summarize(idx_nodes):
+        idx, nodes = idx_nodes
+        nset = set(nodes)
+        facts = []
+        for u, v, d in g.edges(data=True):
+            if u in nset and v in nset and d.get("layer") == "llm":
+                lu = g.nodes[u].get("label", u)
+                lv = g.nodes[v].get("label", v)
+                facts.append(f"{lu} -[{d['relation']}]-> {lv} [{d.get('source', '')}]")
+        if not facts:
+            for u, v, d in g.edges(data=True):
+                if u in nset and v in nset and d.get("relation") in ("MENTIONS", "RELATED"):
+                    facts.append(f"{g.nodes[u].get('label', u)} -[{d['relation']}]-> {g.nodes[v].get('label', v)}")
+        labels = [g.nodes[n].get("label", n) for n in nodes[:25]]
+        prompt = (
+            f"Community {idx} ({len(nodes)} nodes). Sample entities/pages: {', '.join(labels)}\n"
+            f"Key facts:\n" + ("\n".join(facts[:25]) or "(none)") + "\n\n"
+            "Write a concise 2-3 sentence summary of what this community covers, citing key [slug]s if present."
+        )
+        summary = llm.chat(prompt, system="Summarize a documentation knowledge-graph community concisely.",
+                           tier="fast", max_tokens=250).strip()
+        pages = [n[5:] for n in nodes if n.startswith("page:")]
+        return {"id": idx, "size": len(nodes), "pages": pages, "summary": summary}
+
+    out = llm.pmap(summarize, list(enumerate(comms)))
+    COMMUNITIES_FILE.write_text(json.dumps(out, indent=2, ensure_ascii=False), encoding="utf-8")
+    return out
 
 
 # ------------------------------------------------------------------- build
@@ -226,6 +328,10 @@ if __name__ == "__main__":
     ap.add_argument("--no-llm", action="store_true", help="deterministic + derived layers only")
     ap.add_argument("--limit", type=int)
     ap.add_argument("--similar", action="store_true", help="stretch: add SIMILAR_TO edges")
+    ap.add_argument("--communities", action="store_true", help="bonus: build Louvain community summaries")
     args = ap.parse_args()
-    _, stats = build(use_llm=not args.no_llm, limit=args.limit, similar=args.similar)
+    g, stats = build(use_llm=not args.no_llm, limit=args.limit, similar=args.similar)
+    if args.communities:
+        comms = build_communities(g)
+        stats["communities"] = len(comms)
     print(json.dumps(stats, indent=2))
